@@ -2,13 +2,17 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"testing"
+	"time"
 )
 
 func TestRemoveHopByHopHeaders(t *testing.T) {
@@ -160,4 +164,207 @@ func TestHandleConnect(t *testing.T) {
 	if string(buf) != "pong" {
 		t.Errorf("tunnel echo = %q, want pong", buf)
 	}
+}
+
+func TestExitDialerFailsClosed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	nodeSet := func(context.Context) error { return nil }
+	tests := []struct {
+		name        string
+		nodeIP      string
+		exitNodeSet func(context.Context) error
+		wantDial    bool
+		wantErr     bool
+	}{
+		{"through the tailnet", "127.0.0.1", nodeSet, true, false},
+		{"from the host address", "100.64.0.1", nodeSet, true, true},
+		{"exit node gone", "127.0.0.1", func(context.Context) error { return errNoExitNode }, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var dialed net.Conn
+			d := &exitDialer{
+				dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+					dialed = c
+					return c, err
+				},
+				ips:         func() (netip.Addr, netip.Addr) { return netip.MustParseAddr(tt.nodeIP), netip.Addr{} },
+				exitNodeSet: tt.exitNodeSet,
+			}
+			conn, err := d.DialContext(context.Background(), "tcp", ln.Addr().String())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if (dialed != nil) != tt.wantDial {
+				t.Fatalf("dialed = %v, want %v", dialed != nil, tt.wantDial)
+			}
+			if err == nil {
+				conn.Close()
+			} else if dialed != nil {
+				if _, err := dialed.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+					t.Errorf("bypassing connection left open: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func newDirectProxy(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(&forwardProxy{
+		transport:        &http.Transport{DialContext: (&net.Dialer{}).DialContext},
+		halfCloseTimeout: 500 * time.Millisecond,
+	})
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestConnectHalfClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		req, _ := io.ReadAll(c)
+		c.Write(append([]byte("got "), req...))
+	}()
+
+	conn, err := net.Dial("tcp", newDirectProxy(t).Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: x\r\n\r\n", ln.Addr())
+	br := bufio.NewReader(conn)
+	if _, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect}); err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte("req"))
+	conn.(*net.TCPConn).CloseWrite()
+
+	got, err := io.ReadAll(br)
+	if err != nil || string(got) != "got req" {
+		t.Fatalf("reply = %q, err = %v, want %q", got, err, "got req")
+	}
+}
+
+func TestHTTPStreamsImmediately(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "first")
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer up.Close()
+	defer close(release)
+
+	proxyURL, err := url.Parse(newDirectProxy(t).URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return proxyURL, nil }}}
+	resp, err := client.Get(up.URL)
+	if err != nil {
+		t.Fatalf("response held back until the upstream finished: %v", err)
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != "first" {
+		t.Fatalf("first chunk = %q, err = %v", buf, err)
+	}
+}
+
+// halfClosedTunnel opens a tunnel to a target running serve and closes the
+// client's sending side.
+func halfClosedTunnel(t *testing.T, serve func(net.Conn)) *bufio.Reader {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		io.Copy(io.Discard, c)
+		serve(c)
+	}()
+
+	conn, err := net.Dial("tcp", newDirectProxy(t).Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: x\r\n\r\n", ln.Addr())
+	br := bufio.NewReader(conn)
+	if _, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect}); err != nil {
+		t.Fatal(err)
+	}
+	conn.(*net.TCPConn).CloseWrite()
+	return br
+}
+
+func TestHalfClosedTunnelIsClosedWhenIdle(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	br := halfClosedTunnel(t, func(net.Conn) { <-release })
+
+	_, err := br.ReadByte()
+	var ne net.Error
+	if err == nil || (errors.As(err, &ne) && ne.Timeout()) {
+		t.Fatalf("err = %v, want the proxy to close the idle tunnel", err)
+	}
+}
+
+func TestHalfClosedTunnelStaysOpenWhileActive(t *testing.T) {
+	br := halfClosedTunnel(t, func(c net.Conn) {
+		for range 10 {
+			time.Sleep(100 * time.Millisecond)
+			c.Write([]byte("x"))
+		}
+	})
+
+	got, err := io.ReadAll(br)
+	if err != nil || len(got) != 10 {
+		t.Fatalf("got %d bytes, err = %v, want 10 bytes sent over longer than the idle timeout", len(got), err)
+	}
+}
+
+func TestHTTPSendsHeadersBeforeBody(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer up.Close()
+	defer close(release)
+
+	proxyURL, err := url.Parse(newDirectProxy(t).URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return proxyURL, nil }}}
+	resp, err := client.Get(up.URL)
+	if err != nil {
+		t.Fatalf("headers held back until the first body byte: %v", err)
+	}
+	resp.Body.Close()
 }

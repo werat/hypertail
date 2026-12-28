@@ -2,20 +2,28 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
+)
+
+const (
+	dialTimeout      = 15 * time.Second
+	halfCloseTimeout = 60 * time.Second
 )
 
 func main() {
@@ -66,17 +74,30 @@ func main() {
 	}
 	log.Printf("Exit node set to %q", *exitNode)
 
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return srv.Dial(ctx, network, addr)
+	dialer := &exitDialer{
+		dial: srv.Dial,
+		ips:  srv.TailscaleIPs,
+		exitNodeSet: func(ctx context.Context) error {
+			st, err := lc.StatusWithoutPeers(ctx)
+			if err != nil {
+				return fmt.Errorf("Status: %w", err)
+			}
+			if st.ExitNodeStatus == nil {
+				return errNoExitNode
+			}
+			return nil
 		},
+	}
+
+	transport := &http.Transport{
+		DialContext:           dialer.DialContext,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
-	proxy := &forwardProxy{transport: transport}
+	proxy := &forwardProxy{transport: transport, halfCloseTimeout: halfCloseTimeout}
 
 	httpSrv := &http.Server{
 		Addr:    *listen,
@@ -144,8 +165,47 @@ func setExitNode(ctx context.Context, lc *local.Client, exitNodeSel string) erro
 	return nil
 }
 
+var errNoExitNode = errors.New("exit node is not set")
+
+// exitDialer dials through the tailnet and refuses connections that would leave
+// from the host's own address: tsnet falls back to the host network when no
+// peer routes the destination, e.g. after the exit node is removed.
+//
+// If the exit node disappears between the exitNodeSet check and the dial, the
+// destination still sees a TCP handshake from the host's address before the
+// connection is closed. No payload is sent. Closing that window would require
+// dialing netstack directly instead of using srv.Dial.
+type exitDialer struct {
+	dial        func(ctx context.Context, network, addr string) (net.Conn, error)
+	ips         func() (ip4, ip6 netip.Addr)
+	exitNodeSet func(context.Context) error
+}
+
+func (d *exitDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
+	if err := d.exitNodeSet(ctx); err != nil {
+		return nil, err
+	}
+	conn, err := d.dial(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	local, err := netip.ParseAddrPort(conn.LocalAddr().String())
+	ip4, ip6 := d.ips()
+	if ip := local.Addr().Unmap(); err != nil || (ip != ip4 && ip != ip6) {
+		conn.Close()
+		return nil, fmt.Errorf("refusing %s: connection bypasses the exit node", addr)
+	}
+	return conn, nil
+}
+
 type forwardProxy struct {
 	transport *http.Transport
+	// halfCloseTimeout is how long a tunnel may stay idle once one side has
+	// finished sending.
+	halfCloseTimeout time.Duration
 }
 
 func (p *forwardProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -170,7 +230,23 @@ func (p *forwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	removeHopByHopHeaders(resp.Header)
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	rc := http.NewResponseController(w)
+	rc.Flush() // the upstream may send headers long before any body
+	io.Copy(flushWriter{w, rc}, resp.Body)
+}
+
+// flushWriter sends every chunk at once so streamed responses are not held back.
+type flushWriter struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+func (f flushWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return n, f.rc.Flush()
 }
 
 func (p *forwardProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -197,20 +273,55 @@ func (p *forwardProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	done := make(chan struct{}, 2)
+	t := &tunnel{idleTimeout: p.halfCloseTimeout}
+	done := make(chan struct{})
 	// Copy from clientBuf (not clientConn) so any bytes the client pipelined
 	// after the CONNECT request are drained from the buffer before reading
 	// directly from the socket.
 	go func() {
-		io.Copy(targetConn, clientBuf)
-		done <- struct{}{}
+		defer close(done)
+		t.pipe(targetConn, clientConn, clientBuf)
 	}()
-	go func() {
-		io.Copy(clientConn, targetConn)
-		done <- struct{}{}
-	}()
+	t.pipe(clientConn, targetConn, targetConn)
 	<-done
 }
+
+// tunnel relays both directions of a CONNECT. Once one direction has finished,
+// the other must keep moving data or it is closed after idleTimeout.
+type tunnel struct {
+	idleTimeout time.Duration
+	halfClosed  atomic.Bool
+}
+
+// pipe copies r, which reads from src, into dst. On EOF it closes only dst's
+// write side so the other direction can finish; on error it closes both.
+func (t *tunnel) pipe(dst, src net.Conn, r io.Reader) {
+	_, err := io.Copy(dst, readerFunc(func(p []byte) (int, error) {
+		n, err := r.Read(p)
+		if t.halfClosed.Load() {
+			t.extend(src, dst)
+		}
+		return n, err
+	}))
+	if cw, ok := dst.(interface{ CloseWrite() error }); ok && err == nil && cw.CloseWrite() == nil {
+		t.halfClosed.Store(true)
+		t.extend(dst, src)
+		return
+	}
+	dst.Close()
+	src.Close()
+}
+
+// extend gives the direction that reads from and writes to another idleTimeout.
+func (t *tunnel) extend(from, to net.Conn) {
+	deadline := time.Now().Add(t.idleTimeout)
+	from.SetReadDeadline(deadline)
+	to.SetWriteDeadline(deadline)
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func copyHeaders(dst, src http.Header) {
 	for k, vs := range src {
